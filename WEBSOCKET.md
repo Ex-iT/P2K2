@@ -4,278 +4,60 @@
 
 This document explains how the P2K2 application interacts with the P2000 WebSocket service provided by livep2000.nl. The WebSocket delivers real-time emergency service notifications from the Netherlands.
 
+The old endpoint and handshake (`wss://www.livep2000.nl/LSM/websocket`, `TYP: "ANN"`, COO/UID session cookies) have been retired. The server now answers that endpoint with a `COM: 17` redirect notice instead of timeline data. The livep2000.nl monitor now uses a JWT-authenticated WebSocket on a different host.
+
 ## Connection Details
 
-- **WebSocket URL**: `wss://www.livep2000.nl:443/LSM/websocket`
-- **Protocol**: WebSocket (RFC 6455)
-- **Data Format**: JSON messages
+- **WebSocket URL**: `wss://winnies.livep2000.nl/LSWT/websocket`
+- **Token endpoint**: `POST https://www.livep2000.nl/monitor-sessie/token`
+- **Protocol**: WebSocket (RFC 6455), JSON messages
+- **Proxy**: `POST /api/ws-token` (`server/api/ws-token.post.ts`)
 
 ## Connection Flow
 
-1. **Initial Connection**: Client establishes WebSocket connection
-2. **Handshake**: Client sends authentication message with session (COO/UID)
-3. **Authentication**: Server responds with auth confirmation (COM: 7) containing session cookies
-4. **Data Request**: Client requests data with full RAD filter (after auth completes)
-5. **Data Streaming**: Server streams timeline data
-6. **Keep-alive**: Server sends periodic COM: 29 messages
+1. **Token request**: Client calls `POST /api/ws-token`; the Nuxt server route requests a guest JWT from `https://www.livep2000.nl/monitor-sessie/token` with `Origin: https://www.livep2000.nl` and body `{}`. Response is `{ "token": "<jwt>" }`.
+   - The upstream endpoint returns `403` unless the `Origin` header is `https://www.livep2000.nl` (a `Referer` alone is not enough). Browsers cannot set that header for a cross-origin request, so the token must be fetched server-side.
+   - Guest JWTs are short-lived (about 10 minutes). A fresh token is fetched on every connect/reconnect.
+2. **WebSocket connection**: Client opens `wss://winnies.livep2000.nl/LSWT/websocket`.
+3. **Authentication**: On `open`, client sends `{ "COM": 6, "TYP": "JWT", "JWT": "<token>" }`.
+4. **Auth response**: Server answers with `COM: 7` including `CST`, `USN` and `RAD`. `CST` is `15` for a guest or `10` for a member; any other value means the JWT was rejected.
+5. **Data request**: After auth, client sends `{ "COM": 12, "RAD": { ...full 10-word RAD... }, "SPI": 0 }`.
+6. **Data streaming**: Server sends a bare JSON array of message objects (newest first); updates may also arrive as `{ "COM": 13, "data": [...] }`.
+7. **Keep-alive**: Server sends `{ "COM": 29 }`. Client sends `{ "COM": 38 }` after 5 minutes of inactivity; server replies `{ "COM": 39 }`.
 
 ### Message Sequence
 
 ```
-Client -> Server: WebSocket Connection
-Client -> Server: { TYP: "ANN", COO: "", UID: "", COM: 6 }
-Server -> Client: { COM: 7, RAD: [...], UID: ..., COO: ..., ... }  (auth response + session)
-Client -> Server: { COM: 12, FRQ: false, RAD: {...} }  (after auth completes)
-Server -> Client: [ timeline_data_array ]
-Server -> Client: { COM: 29 } (keep-alive)
-Server -> Client: [ more_timeline_data ]
+Client -> HTTP:  POST /api/ws-token  (proxied to livep2000 token endpoint)
+Client -> Server: WebSocket connection to winnies.livep2000.nl/LSWT/websocket
+Client -> Server: { "COM": 6, "TYP": "JWT", "JWT": "<token>" }
+Server -> Client: { "RAD": [...], "CST": 15, "USN": "gast", "COM": 7 }
+Client -> Server: { "COM": 12, "RAD": { "0": "...", ..., "9": "..." }, "SPI": 0 }
+Server -> Client: [ message, message, ... ]   (bare array, newest first)
+Server -> Client: { "COM": 29 }                (keep-alive)
+Server -> Client: { "COM": 13, "data": [...] } (batched timeline update)
+Server -> Client: "X"                          (no results for selection)
 ```
 
-## Critical Implementation Details
-
-### 1. Session Handling
-
-The server is **stateful** - it tracks connection state via cookies (COO) and user ID (UID):
-
-- On auth response (COM: 7), capture `COO` and `UID` from the server
-- On reconnection, include these values in the handshake to maintain session state
-
-```typescript
-// In useSocket.ts
-let sessionCOO = ''
-let sessionUID = ''
-
-// After auth response
-case WS_AUTH_RESPONSE:
-  sessionCOO = response.COO
-  sessionUID = String(response.UID)
-  break
-```
-
-### 2. Authentication Timing
-
-**Important**: Wait for authentication to complete before requesting data. The server needs time to process the handshake before it accepts region requests.
-
-Implementation pattern:
-- Queue any region requests that arrive before auth completes
-- Send queued requests after receiving COM: 7
-
-```typescript
-let pendingRegionData: RADMap[] | null = null
-
-// In auth handler
-case WS_AUTH_RESPONSE:
-  if (pendingRegionData) {
-    sendRegionData(pendingRegionData)
-    pendingRegionData = null
-  }
-  break
-
-// In requestRegionData
-function requestRegionData(radData: RADMap | RADMap[]) {
-  if (sessionCOO) {
-    sendRegionData(maps)
-  } else {
-    pendingRegionData = maps
-  }
-}
-```
-
-### 3. Multi-Region Selection
-
-The original approach of sending multiple `FRQ=false` requests with delays doesn't work reliably. Instead, **combine multiple region RADs into a single full RAD**.
-
-Each region config in `config.ts` has a partial RAD (2-3 keys). To combine:
-1. Convert each region's RAD from base-36 strings to binary (320-bit array)
-2. OR the binary representations together
-3. Convert back to base-36 RAD (10 keys, all keys must be present)
-
-```typescript
-// utils/radixUtils.ts
-function radToBin(rad: RADMap): number[] {
-  // Convert each RAD key (base-36) to 32-bit binary
-}
-
-function binToRad(bin: number[]): RADMap {
-  // Convert binary back to base-36 strings
-}
-
-function combineRADs(radMaps: RADMap[]): RADMap {
-  const combinedBin = radToBin(radMaps[0]!)
-  for (let i = 1; i < radMaps.length; i++) {
-    const radBin = radToBin(radMaps[i]!)
-    for (let j = 0; j < combinedBin.length; j++) {
-      combinedBin[j] = (combinedBin[j] ?? 0) | (radBin[j] ?? 0)
-    }
-  }
-  return binToRad(combinedBin)
-}
-```
-
-**Why this works**: The server expects a full RAD (all 10 keys present) to properly filter. Partial RAD returns 0 items.
-
-### 4. FRQ Flag Behavior
-
-- `FRQ: true` - Server ignores the RAD object and returns data based on its stored filter
-- `FRQ: false` - Server uses the provided RAD for filtering
-
-**Always use `FRQ: false`** with a full combined RAD.
-
-## RAD and BIN Encoding System
-
-The livep2000.nl server uses a binary encoding system to filter which regions and alerts to send.
-
-### BIN Array (Binary Array)
-
-The BIN is a 320-bit binary array (10 x 32-bit chunks):
-
-```
-userObj.BIN = [bit0, bit1, bit2, ..., bit319]
-```
-
-Each bit controls specific functionality:
-
-| Bit Range | Purpose |
-|-----------|---------|
-| 0-125 | Region enablement (25 regions x 5 bits each) |
-| 130-134 | Button states |
-| 135 | City/place selector enable |
-| 144-159 | Display settings |
-| 160-163 | Selected menu (4 bits) |
-| 164-169 | Pre-selected region (6 bits) |
-| 164-179 | Sound/volume settings |
-| 180-183 | Selected sound (4 bits) |
-| 184-187 | Volume level (4 bits) |
-| 188-191 | Zoom level (4 bits) |
-| 232-275 | City range (12 bits x 4 slots) |
-| 280-283 | City enabled flags |
-
-### Region Bit Mapping
-
-Each region uses 5 consecutive bits (offset = regionIndex * 5):
-
-```
-Region 0 (Alle regios):  bits 0-4
-Region 1 (Groningen):    bits 5-9
-Region 2 (Friesland):    bits 10-14
-Region 3 (Drenthe):       bits 15-19
-... (continues for 25 regions)
-```
-
-Within each region's 5 bits:
-- bit + 0: Region enabled/disabled
-- bit + 1-4: Region-specific settings
-
-### RAD Array (Radix-36 Encoding)
-
-The BIN array is split into 10 chunks of 32 bits and encoded as base-36 strings:
-
-```
-userObj.RAD = [
-  "1gp7nj3",  // bits 0-31
-  "1ug4yd3",  // bits 32-63
-  "ydb931",   // bits 64-95
-  "1pv5ur3",  // bits 96-127
-  "3",        // bits 128-159
-  "13vwye8",  // bits 160-191
-  "0",        // bits 192-223
-  "0",        // bits 224-255
-  "0",        // bits 256-287
-  "0"         // bits 288-319
-]
-```
-
-### Encoding Functions (from livep2000.nl)
-
-```javascript
-// Binary to base-36 (single 32-bit chunk)
-function arrayToRadix36X1(bitARR) {
-  const decimal = BinToDec(bitARR)
-  return DecToHex(decimal, 36) // base-36 string
-}
-
-// Binary to RAD array (entire 320 bits)
-function arrayToRadix36X6(binArray) {
-  const chunks = []
-  const numChunks = Math.ceil(binArray.length / 32)
-  for (let x = 0; x < numChunks; x++) {
-    const chunk = binArray.slice(x * 32, x * 32 + 32)
-    chunks.push(arrayToRadix36X1(chunk))
-  }
-  return chunks
-}
-
-// Binary to decimal
-function BinToDec(bits) {
-  let result = 0
-  for (let i = 0; i < bits.length; i++) {
-    if (bits[i]) result += 2 ** i
-  }
-  return result
-}
-
-// Decimal to binary
-function DecToBin(value, bits) {
-  const result = []
-  for (let i = 0; i < bits; i++) {
-    result[i] = value % 2 >= 1 ? 1 : 0
-    value = Math.floor(value / 2)
-  }
-  return result
-}
-```
-
-### Setting Bits and Values
-
-```javascript
-// Set a single bit
-function setBit(bitNumber, value) {
-  if (userObj.BIN[bitNumber] != value) {
-    userObj.BIN[bitNumber] = value
-    const segmentNumber = Math.floor(bitNumber / 32)
-    userObj.RAD[segmentNumber] = arrayToRadix36X1(
-      userObj.BIN.slice(segmentNumber * 32, (segmentNumber + 1) * 32)
-    )
-  }
-}
-
-// Set multiple bits (numBits = number of bits)
-function setVal(value, startBit, numBits) {
-  const binary = DecToBin(value, numBits)
-  for (let x = 0; x < binary.length; x++) {
-    userObj.BIN[startBit + x] = binary[x]
-  }
-  const segmentNumber = Math.floor(startBit / 32)
-  userObj.RAD[segmentNumber] = arrayToRadix36X1(
-    userObj.BIN.slice(segmentNumber * 32, (segmentNumber + 1) * 32)
-  )
-}
-```
+There is **no COO/UID session state** anymore. Authentication is entirely the JWT supplied in the handshake.
 
 ## Client to Server Messages
 
-### 1. Authentication Handshake
+### Authentication
 
 ```json
 {
-  "TYP": "ANN",
-  "COO": "session_cookie_from_previous_response",
-  "UID": "user_id_from_previous_response",
-  "COM": 6
+  "COM": 6,
+  "TYP": "JWT",
+  "JWT": "<guest jwt from /api/ws-token>"
 }
 ```
 
-- `TYP`: Account type ("ANN" = Anonymous, "MEM" = Member)
-- `COO`: Cookie from previous auth response (empty for first connection)
-- `UID`: User ID from previous auth response (empty for first connection)
-- `COM`: Command code (6 = authentication request)
-
-### 2. Data Request
+### Data Request
 
 ```json
 {
   "COM": 12,
-  "FRQ": false,
   "RAD": {
     "0": "1gp7nj3",
     "1": "1ug4yd3",
@@ -287,69 +69,82 @@ function setVal(value, startBit, numBits) {
     "7": "0",
     "8": "0",
     "9": "0"
-  }
+  },
+  "SPI": 0
 }
 ```
 
-- `COM`: Command code (12 = data request)
-- `FRQ`: First request flag
-  - `true`: Server ignores RAD, uses stored filter
-  - `false`: Server uses provided RAD for filtering
-- `RAD`: Full region filter map (ALL 10 keys required)
+- `COM`: `12` (DATq, request messages / send changed selection)
+- `RAD`: Full region filter map (all 10 keys required; partial maps are expanded by `combineRADs`)
+- `SPI`: `0` requests the current list from the newest message; omit it to only send changed settings
 
-**Important**: Partial RAD (e.g., only keys 0 and 5) returns 0 items.
+### Ping
+
+```json
+{ "COM": 38 }
+```
 
 ## Server to Client Messages
 
-### 1. Authentication Response (COM: 7)
+### Authentication Response (COM: 7)
 
 ```json
 {
-  "COM": 7,
-  "UID": 1234567,
-  "COO": "session_cookie_string",
-  "USN": "username",
+  "RAD": ["1gp7nj3", "1ug4yd3", "ydb931", "1pv5ur3", "3", "13vwye8", "0", "0", "0", "0"],
   "CST": 15,
-  "RAD": ["1gp7nj3", "1ug4yd3", "ydb931", "1pv5ur3", "3", "13vwye8", "0", "0", "0", "0"]
+  "USN": "gast",
+  "COM": 7
 }
 ```
 
-- `CST`: Connection state (15 = anonymous connected)
-- `COO`: Session cookie - SAVE THIS for reconnection
-- `UID`: User ID - SAVE THIS for reconnection
-- `RAD`: Server's current region filter
+- `CST`: Connection state — `15` = guest, `10` = logged-in member
+- `USN`: Username (`gast` for guests)
+- `RAD`: Server's default/current settings encoded as 10 base-36 words
 
-### 2. Timeline Data Array
+### Timeline Data
+
+A bare JSON array (or `{ "COM": 13, "data": [...] }`), newest first:
 
 ```json
 [
   {
-    "SPI": 2605081241050212,
-    "DII": 2,
-    "LAT": 52.2622795,
-    "LON": 4.6296128,
-    "REI": 12,
-    "TXT": "B2 12251 Rit 68474 <span class=s>SPOORSTRAAT</span> <span class=c>NIEUW-VENNEP</span>",
+    "SPI": 2612311056360302,
+    "DII": 3,
+    "LAT": 53.3924778,
+    "LON": 6.002573,
+    "REI": 2,
+    "TXT": "Ongeval/Wegvervoer/Letsel prio 1 <span class=c>WIERUM</span> <span class=s>KOATERHUSTERWEI</span>",
     "capcodes": [
-      { "CPI": 126999, "CTT": "MKA Kennemerland ( Monitorcode )" },
-      { "CPI": 126251, "CTT": "MKA Kennemerland ( Medium Care Ambulance 12-251 )" }
+      { "CPI": 330112, "CTT": "Politie Friesland ( Persinformatie )" }
     ]
   }
 ]
 ```
 
-### 3. Keep-alive (COM: 29)
+Important details:
 
-```json
-{
-  "COM": 29
-}
-```
+- `SPI` is a 16-digit number/string: `DDMMYYHHmmss` + `DII` + `RII`
+- `LAT` and `LON` may be `null` (no coordinates) or numbers
+- `REI` is the safety region number (same value as the last two SPI digits)
+- `TXT` contains HTML (`<span class=c>` city, `<span class=s>` street, `<b>`/`<i>` tokens)
+- `capcodes` is an array of `{ CPI: number, CTT: string }` objects
 
-## Data Structure Fields
+### Other Messages
 
-### SPI (Service Point Identifier)
-16-digit timestamp with dispatch info encoded:
+| Message | Meaning |
+|---------|---------|
+| `"X"` | No messages for the current selection |
+| `{ "COM": 13, "data": [...] }` | Timeline messages (DATr) |
+| `{ "COM": 25 }` | Server is restarting (GRAc) |
+| `{ "COM": 29 }` | Keep-alive |
+| `{ "COM": 39 }` | Ping response |
+| `{ "COM": 40 }` | No messages for the selection (EMPc) |
+| `{ "COM": 17, ... }` | Redirect/notice from the retired `/LSM` endpoint; indicates a wrong endpoint |
+
+## SPI Field
+
+`SPI` encodes the timestamp and dispatch info:
+
 - Positions 1-2: Day (DD)
 - Positions 3-4: Month (MM)
 - Positions 5-6: Year (YY)
@@ -358,70 +153,61 @@ function setVal(value, startBit, numBits) {
 - Positions 11-12: Second (SS)
 - Positions 13-14: DII (Dispatch Info Identifier)
 - Positions 15-16: RII (Region Info Identifier)
-- Parsed via `utils/parseSpi.ts` with bounds checking for invalid values
 
-### DII (Dispatch Info Identifier)
-Determines the alert priority and service type (icon mapping).
+Parsed via `utils/parseSpi.ts`.
 
-### Capcodes
-Array of capability/cader identifiers:
-- `CPI`: Numeric code for the unit
-- `CTT`: Description text
+## DII (Dispatch Info Identifier)
 
-### TXT (Message Text)
-Contains HTML spans:
-- `<span class=s>`: Street/location
-- `<span class=c>`: City/municipality
+Determines the service type/icon via `utils/getDiiIcon.ts`:
+
+| DII | Service |
+|-----|---------|
+| 0 | General |
+| 1 | Brandweer (fire) |
+| 2 | Ambulance |
+| 3 | Politie |
+| 4 | KNRM |
+| 5 | GHOR |
+| 6 | Reddingsbrigade |
+| 9 | Traumaheli |
 
 ## Priority Codes
 
-The TXT field often starts with a priority code indicating urgency. These are documented codes used by the Dutch emergency services:
+Extracted from `TXT` in `utils/parseDataToItems.ts` (`getPriority()`):
 
-### Ambulance
+| Code | Priority |
+|------|----------|
+| `A0`, `A1`, `P 1` / `Prio 1` | `p1` (red) |
+| `A2`, `P 2` / `Prio 2` | `p2` (amber) |
+| `B`, `B1`/`B2`, `P 3` / `Prio 3` | `p3` (slate) |
 
-| Code | Priority | Meaning |
-|------|----------|---------|
-| `A0` | p1 | Reanimation / acute life threat — highest priority, sirene + zwaailicht |
-| `A1` | p1 | Life-threatening — sirene + zwaailicht, 15 min response time |
-| `A2` | p2 | Urgent — no sirene, no immediate life threat |
-| `B` / `B1` / `B2` | p3 | Planned transport — no urgency |
+## RAD and BIN Encoding System
 
-### Fire department (Brandweer)
+`RAD` is 320 bits (10 x 32-bit words) encoded as base-36 strings, indexed `0` through `9`. Bit layout is unchanged from the old protocol:
 
-| Code | Priority | Meaning |
-|------|----------|---------|
-| `P 1` / `Prio 1` | p1 | Spoed — sirene + zwaailicht |
-| `P 2` / `Prio 2` | p2 | Urgent — no sirene, some traffic exemptions |
-| `P 3` / `Prio 3` | p3 | Routine — normal traffic rules |
+| Bit Range | Purpose |
+|-----------|---------|
+| 0-129 | Region enablement (26 regions x 5 bits) |
+| 130-134 | Button states |
+| 135 | City/place selector enable |
+| 144-159 | Display/list settings |
+| 160-163 | Selected menu |
+| 164-169 | Pre-selected region |
+| 172-174 | Display options |
+| 180-191 | Sound/volume settings |
 
-### Police (Politie)
+Each region uses 5 bits starting at `regionIndex * 5`:
 
-| Code | Priority | Meaning |
-|------|----------|---------|
-| `Prio 1` | p1 | Emergency response — sirene + zwaailicht |
-| `Prio 2` | p2 | Urgent response |
+- bit + 0: region enabled
+- bits + 1..4: services (1 = Brandweer, 2 = Ambulance, 3 = Politie, 4 = KNRM)
 
-### Implementation
+Region 0 is "Alle regios" (bits 0-4). Regions 1-25 are the safety regions in `config.ts`, matching `livep2000.nl/monitor/javascript/regions.js`.
 
-In `utils/parseDataToItems.ts`, the `getPriority()` function extracts the priority from `item.TXT` using regex patterns (case-insensitive). The returned string (`'p1'`, `'p2'`, `'p3'`, or `''`) is used to apply color styling to the timeline icon in `pages/index.vue`.
-
-### Visual Mapping
-
-| Priority | Color | Tailwind Class |
-|----------|-------|----------------|
-| p1 (A0/A1/P 1/Prio 1) | Red | `text-red-500` |
-| p2 (A2/P 2/Prio 2) | Amber | `text-amber-500` |
-| p3 (B/B1/B2/P 3/Prio 3) | Slate | `text-slate-400` |
+`utils/radixUtils.ts` converts base-36 words to bits, ORs multiple region maps together, and always returns a full 10-word RAD. Partial region maps in `config.ts` (2-3 keys) are expanded this way before sending.
 
 ## Region Data Configuration
 
-Each region in `config.ts` is defined by a partial RADMap:
-
-```typescript
-type RADMap = Record<string, string>
-```
-
-Individual regions have partial RAD (2-3 keys), "Alle regios" has full RAD (10 keys):
+Each region in `config.ts` is a partial RAD map; "Alle regios" has the full 10-word map. `combineRADs` expands and combines selections:
 
 ```typescript
 // All regions (full 10-key RAD)
@@ -451,23 +237,26 @@ const GRONINGEN = {
 
 | File | Purpose |
 |------|---------|
-| `composables/useSocket.ts` | WebSocket connection, session handling, region requests |
+| `composables/useSocket.ts` | Connection, token fetch, JWT handshake, reconnects, region requests, ping |
+| `server/api/ws-token.post.ts` | Server-side proxy for the livep2000 token endpoint |
 | `composables/useWebStorage.ts` | LocalStorage persistence |
 | `components/RegionsMenu.vue` | Region selection dropdown (v-model) |
 | `pages/index.vue` | Main page, connects socket, loads/saves settings |
-| `config.ts` | Region definitions (REGIONS array) |
+| `config.ts` | WebSocket URL/token endpoint constants and REGIONS array |
 | `utils/radixUtils.ts` | RAD binary conversion and combining |
-| `utils/parseDataToItems.ts` | Raw WebSocket data → TimelineAlert objects |
-| `utils/parseSpi.ts` | SPI timestamp parsing with bounds checking |
+| `utils/parseDataToItems.ts` | Raw WebSocket data -> TimelineAlert objects |
+| `utils/parseSpi.ts` | SPI timestamp parsing |
 | `utils/openMap.ts` | Map URL generation from coordinates |
 
 ### Data Flow
 
 1. **Page load**: `index.vue` loads saved regions from localStorage via `userSettings`
-2. **Mount**: Opens WebSocket connection
-3. **Auth**: Server responds with COM:7 containing COO/UID session
-4. **After auth**: Region data request sent with combined full RAD
-5. **On region change**: Watch triggers new request with updated RAD
+2. **Mount**: calls `connect()`, which fetches a JWT via `/api/ws-token`
+3. **Socket open**: client sends `{ COM: 6, TYP: "JWT", JWT }`
+4. **Auth (COM: 7)**: client flushes the queued region request `{ COM: 12, RAD, SPI: 0 }`
+5. **Messages**: bare arrays / `COM: 13` data are added to the top of the list
+6. **Region change**: list is cleared and a new `{ COM: 12, RAD, SPI: 0 }` request is sent
+7. **Reconnect**: on close, fetch a fresh token and retry (max 3 attempts, 1 second delay)
 
 ### Region Selection Rules
 
@@ -477,16 +266,15 @@ const GRONINGEN = {
 
 ## Safety Considerations
 
-To prevent server overload:
-
 1. Single WebSocket connection only
 2. Limit reconnection attempts (max 3)
-3. 1+ second delay between reconnection attempts
+3. 1 second delay between reconnection attempts
 4. Wait for auth before requesting data
+5. Token endpoint is called server-side via `/api/ws-token`
 
 ## Error Handling
 
-- Connection errors trigger reconnection attempts
-- JSON parsing errors are caught and logged
-- Session errors clear auth and re-authenticate
+- Token fetch or connection errors trigger reconnection attempts
+- JSON parsing errors are caught and logged; the `"X"` no-result marker is ignored
+- Auth rejection (unexpected `CST`) closes the socket and triggers reconnect
 - All errors exposed via `error` ref for UI feedback
