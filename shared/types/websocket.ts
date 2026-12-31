@@ -28,8 +28,8 @@ export type RawCapcodeTuple = [number, string]
 export interface RawTimelineObject {
   SPI: number | string
   DII: number | string
-  LAT: number | string
-  LON: number | string
+  LAT: number | string | null
+  LON: number | string | null
   REI: number | string
   TXT: string
   capcodes: RawCapcodeEntry[]
@@ -38,8 +38,8 @@ export interface RawTimelineObject {
 export type RawTimelineArray = [
   number | string,
   number | string,
-  number | string,
-  number | string,
+  number | string | null,
+  number | string | null,
   number | string,
   string,
   RawCapcodeEntry[],
@@ -76,11 +76,9 @@ export interface IREGION {
 
 export interface WSResponse {
   COM?: number
-  COO?: string
   CST?: number
-  DAT?: RawTimelineData[]
+  data?: RawTimelineData[]
   RAD?: string[]
-  UID?: number | string
   USN?: string
   [key: string]: unknown
 }

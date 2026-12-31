@@ -34,12 +34,16 @@ function getPriority(text: string) {
   return ''
 }
 
+function stripHtml(text: string) {
+  return text.replace(/(<([^>]+)>)/g, '')
+}
+
 function parseDataToItems(data: RawTimelineData[]): TimelineAlert[] {
   return data.map((rawItem) => {
     const item = normalizeItem(rawItem)
-    const parsedSpi = parseSpi(item.SPI.toString())
+    const parsedSpi = parseSpi(String(item.SPI))
 
-    const title = item.TXT.replace(/(<([^>]+)>)/g, '') || ''
+    const title = stripHtml(item.TXT) || ''
 
     const description = item.capcodes
       .map((capcode) => {
@@ -48,14 +52,15 @@ function parseDataToItems(data: RawTimelineData[]): TimelineAlert[] {
         }
         return capcode.CTT
       })
+      .map(stripHtml)
       .filter(Boolean)
       .join('\n')
 
     const icon = getDiiIcon(item.DII)
     const priority = getPriority(item.TXT)
 
-    const lat = typeof item.LAT === 'string' ? Number.parseFloat(item.LAT) : (item.LAT as number)
-    const lon = typeof item.LON === 'string' ? Number.parseFloat(item.LON) : (item.LON as number)
+    const lat = typeof item.LAT === 'string' ? Number.parseFloat(item.LAT) : item.LAT
+    const lon = typeof item.LON === 'string' ? Number.parseFloat(item.LON) : item.LON
 
     return {
       label: `${parsedSpi.TME} ${parsedSpi.DTT}`,
@@ -63,8 +68,8 @@ function parseDataToItems(data: RawTimelineData[]): TimelineAlert[] {
       description,
       icon,
       priority,
-      lat: Number.isFinite(lat) ? lat : null,
-      lon: Number.isFinite(lon) ? lon : null,
+      lat: typeof lat === 'number' && Number.isFinite(lat) ? lat : null,
+      lon: typeof lon === 'number' && Number.isFinite(lon) ? lon : null,
       timeDate: {
         time: parsedSpi.TME || '',
         date: parsedSpi.DTT || '',

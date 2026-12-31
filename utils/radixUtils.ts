@@ -65,10 +65,8 @@ export function combineRADs(radMaps: RADMap[]): RADMap {
     return {}
   }
 
-  if (radMaps.length === 1) {
-    return radMaps[0]!
-  }
-
+  // Always run through the bit conversion so partial region maps are
+  // expanded to a full 10-word RAD (the server expects all keys present).
   const combinedBin = radToBin(radMaps[0]!)
 
   for (let i = 1; i < radMaps.length; i++) {
