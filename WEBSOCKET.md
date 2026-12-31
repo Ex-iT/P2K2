@@ -126,8 +126,8 @@ Important details:
 - `SPI` is a 16-digit number/string: `DDMMYYHHmmss` + `DII` + `RII`
 - `LAT` and `LON` may be `null` (no coordinates) or numbers
 - `REI` is the safety region number (same value as the last two SPI digits)
-- `TXT` contains HTML (`<span class=c>` city, `<span class=s>` street, `<b>`/`<i>` tokens)
-- `capcodes` is an array of `{ CPI: number, CTT: string }` objects
+- `TXT` contains HTML (`<span class=c>` city, `<span class=s>` street, `<b>`/`<i>` tokens); `utils/parseDataToItems.ts` strips all tags for the displayed title
+- `capcodes` is an array of `{ CPI: number, CTT: string }` objects; HTML tags in `CTT` are stripped for the displayed description
 
 ### Other Messages
 
