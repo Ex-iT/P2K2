@@ -1,0 +1,42 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    uses: ./.github/workflows/lint.yml
+
+  tests:
+    uses: ./.github/workflows/unit-tests.yml
+
+  ci-success:
+    name: CI success
+    runs-on: ubuntu-latest
+    needs:
+      - lint
+      - tests
+    if: always()
+    steps:
+      - name: Verify all required jobs passed
+        env:
+          LINT_RESULT: ${{ needs.lint.result }}
+          TESTS_RESULT: ${{ needs.tests.result }}
+        run: |
+          if [[ "$LINT_RESULT" != "success" || "$TESTS_RESULT" != "success" ]]; then
+            echo "One or more required CI jobs did not succeed (lint=$LINT_RESULT, tests=$TESTS_RESULT)."
+            exit 1
+          fi
+          echo "All required CI jobs passed."
