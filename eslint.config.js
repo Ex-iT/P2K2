@@ -9,6 +9,7 @@ export default antfu({
     'vue/no-multiple-template-root': 'off',
     'style/brace-style': ['error', '1tbs'],
     'curly': ['error', 'all'],
+    'antfu/reasonable-newline': 'off',
     'vue/singleline-html-element-content-newline': ['error', {
       ignores: ['NuxtLink'],
     }],
